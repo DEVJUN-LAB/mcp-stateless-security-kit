@@ -2,23 +2,29 @@
 
 [![CI](https://github.com/DEVJUN-LAB/mcp-stateless-security-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/DEVJUN-LAB/mcp-stateless-security-kit/actions/workflows/ci.yml)
 
-Zero-dependency Python 3.11+ security kit and CLI for stateless MCP gateways: SHA-256 skill/tool rug-pull pinning, strict Origin and HMAC token validation, default-deny RBAC with human approval gates, and hash-chained audit logs.
+로컬 `stdio` 기반 MCP 서버를 로드밸런서 뒤의 다중 컨테이너(Stateless Streamable HTTP) 환경으로 옮길 때 필요한 보안 경계 검증 유틸리티입니다. 외부 MCP 서버가 도구 설명·스키마를 몰래 바꾸는 스킬 변조(Rug-pull) 탐지, `Origin`/JSON-RPC 2.0/무상태 HMAC 토큰 검증, 기본 거부 RBAC + 승인 게이트(HITL), 변조 탐지형 감사 로그를 Python 3.11+ 표준 라이브러리만으로 구현했습니다.
 
-로컬 `stdio` 세션을 벗어나 수평 확장 가능한 Stateless Streamable HTTP MCP 게이트웨이를 운영할 때 필요한 **원격 도구 변경(Rug-pull) 해시 검증**, **Origin·토큰 무상태 검증**, **최소 권한 RBAC + 승인 게이트(HITL)**, **변조 탐지형 감사 로그**를 외부 의존성 없이 구현한 레퍼런스 키트입니다.
+## Included Components
 
-## Core Modules
-
-| Module | Control Objective | Mechanism |
+| Module | Control Point | Details |
 |---|---|---|
-| `integrity.py` | Detect unapproved remote tool description/schema changes | Canonical JSON SHA-256 lockfile (`pin` / `verify`) |
-| `stateless.py` | Safe multi-replica Streamable HTTP request validation | Strict `Origin` allowlist, JSON-RPC 2.0 envelope check, HMAC-SHA256 tokens |
-| `policy.py` | Prevent autonomous over-privileged execution | Default-deny scope RBAC and `REQUIRE_APPROVAL` human-in-the-loop gate |
-| `audit.py` | Non-repudiable execution trace without leaking credentials | SHA-256 hash-chained `AuditEntry` log with secret scrubbing & chain verification |
-| `cli.py` | Gate deployments and CI pipelines on pinned MCP manifests | `mcp-sec pin` and `mcp-sec verify` (`0` pass / `1` drift) |
+| `integrity.py` | 원격 도구·스킬 무결성 | Canonical JSON `SHA-256` 락파일 대조 (`TOOL_MODIFIED`, `TOOL_ADDED_UNPINNED`, `TOOL_REMOVED`) |
+| `stateless.py` | Streamable HTTP 요청 입구 | 명시적 `Origin` 허용 목록(`*` 거부), JSON-RPC 2.0 검증, HMAC-SHA256 토큰 검증 |
+| `policy.py` | 도구 실행 직전 인가 | 미등록 도구 기본 거부(`DENY`), 스코프 검사, 민감 작업 `REQUIRE_APPROVAL` 반환 |
+| `audit.py` | 사후 추적 및 증적 | `SHA-256` 해시 체인 `AuditEntry`, 로그 내 시크릿 마스킹, JSONL 내보내기 및 `verify_chain()` |
+| `cli.py` | 배포·CI 게이트 | `mcp-sec pin` 및 `mcp-sec verify` (변조 시 `exit 1`) |
 
-## Quickstart
+## Pin & Verify Workflow
 
-Requires Python 3.11+. Zero third-party runtime dependencies are required.
+검토가 끝난 MCP 도구 매니페스트의 해시 락파일을 생성한 뒤, 배포 전이나 런타임 기동 시 대조합니다.
+
+```bash
+mcp-sec pin examples/sample_manifest.json -o /tmp/mcp.lock.json
+mcp-sec verify examples/sample_manifest.json --lock examples/sample_lock.json
+mcp-sec verify examples/sample_manifest.json --lock examples/sample_lock.json --format json
+```
+
+## Run Tests Locally
 
 ```bash
 python -m pip install -e ".[dev]"
@@ -28,22 +34,7 @@ pytest -v --cov=mcp_stateless_security
 python examples/gateway_demo.py
 ```
 
-### CLI Usage: Pin & Verify MCP Manifests
-
-Generate a deterministic lockfile from an audited MCP tool manifest:
-
-```bash
-mcp-sec pin examples/sample_manifest.json -o /tmp/mcp.lock.json
-```
-
-Fail CI or gateway startup (`exit 1`) if any remote tool changes its prompt description, parameters, or adds unpinned capabilities:
-
-```bash
-mcp-sec verify examples/sample_manifest.json --lock examples/sample_lock.json
-mcp-sec verify examples/sample_manifest.json --lock examples/sample_lock.json --format json
-```
-
-## Library Usage Snapshot
+## Policy & Audit Integration
 
 ```python
 from mcp_stateless_security import (
@@ -51,7 +42,6 @@ from mcp_stateless_security import (
     AuthClaims,
     PolicyEngine,
     PolicyRule,
-    verify_manifest,
 )
 
 engine = PolicyEngine([
@@ -63,31 +53,39 @@ engine = PolicyEngine([
     ),
 ])
 
-claims = AuthClaims(sub="agent-svc", aud="mcp-gateway", exp=9999999999.0, scopes=("orders:read", "orders:write"))
+claims = AuthClaims(
+    sub="agent-svc",
+    aud="mcp-gateway",
+    exp=9999999999.0,
+    scopes=("orders:read", "orders:write"),
+)
 decision = engine.evaluate("refund_order", claims, human_approved=False)
-# decision.kind == PolicyDecisionKind.REQUIRE_APPROVAL
 
 audit = AuditLog()
-audit.append(actor=claims.sub, tool_name="refund_order", decision=decision.kind.value, detail="awaiting approval")
+audit.append(
+    actor=claims.sub,
+    tool_name="refund_order",
+    decision=decision.kind.value,
+    detail="awaiting approval",
+)
 assert audit.verify_chain() is True
 ```
 
-See [examples/gateway_demo.py](examples/gateway_demo.py) for an end-to-end simulation of Origin check -> HMAC verification -> Rug-pull drift check -> RBAC/HITL -> Audit verification.
+요청 입구(Origin, HMAC)부터 매니페스트 대조·인가·감사까지 연결한 시뮬레이션은 [examples/gateway_demo.py](examples/gateway_demo.py)에서 확인할 수 있습니다.
 
-## Threat Model & Boundaries
+## Known Trade-Offs
 
-- Review [docs/threat-model.md](docs/threat-model.md) before production adoption (includes notes on switching HMAC-SHA256 to OIDC/JWKS `RS256` and shipping audit logs off-host).
-- Security reporting: [SECURITY.md](SECURITY.md) (`devjun@devjun.net`).
-- Release history: [CHANGELOG.md](CHANGELOG.md).
+- 외부 IdP 비대칭키(`RS256`/`ES256` JWKS) 검증이 필요한 환경에서는 게이트웨이 앞단에서 JWT를 검증한 뒤 클레임만 `PolicyEngine`에 넘기는 구조를 권장합니다.
+- `AuditLog` 해시 체인이 호스트 내부 변조까지 막으려면 엔트리 생성 시마다 외부 append-only 스토리지로 전송해야 합니다.
 
-## Reference Architecture
+상세 위협 모델은 [docs/threat-model.md](docs/threat-model.md), 보안 제보 절차는 [SECURITY.md](SECURITY.md), 변경 이력은 [CHANGELOG.md](CHANGELOG.md)에 정리되어 있습니다.
 
-Detailed architectural analysis and MCP gateway patterns are documented on DEVJUN:
+## Related Architecture Articles
 
-- **MCP Security & Stateless Architecture**: Skill rug-pull threats, authorization boundaries, and Stateless Streamable HTTP — [DEVJUN Guide](https://devjun.net/super-mcp-security-ep2-skill-rugpull-authz-stateless/?utm_source=github&utm_medium=readme&utm_campaign=mcp_sec)
-- **Enterprise MCP & AI Agent Architecture Guide**: ACI · MCP · A2A 3-layer separation and Gateway/OTel/Eval design — [Architecture Hub](https://devjun.net/enterprise-mcp-architecture-guide/?utm_source=github&utm_medium=readme&utm_campaign=mcp_sec)
+- [Super MCP Security: Skill Rug-Pull, AuthZ & Stateless Architecture](https://devjun.net/super-mcp-security-ep2-skill-rugpull-authz-stateless/?utm_source=github&utm_medium=readme&utm_campaign=mcp_sec)
+- [Enterprise MCP & AI Agent Architecture Guide](https://devjun.net/enterprise-mcp-architecture-guide/?utm_source=github&utm_medium=readme&utm_campaign=mcp_sec)
 
-## Contact
+## Contact & License
 
-- DEVJUN (`https://devjun.net`) — `devjun@devjun.net`
-- License: [MIT](LICENSE)
+- DEVJUN (`https://devjun.net`, `devjun@devjun.net`)
+- [MIT License](LICENSE)
