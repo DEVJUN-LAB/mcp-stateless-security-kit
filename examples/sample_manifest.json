@@ -1,0 +1,38 @@
+{
+  "tools": [
+    {
+      "name": "query_ledger",
+      "description": "Read-only lookup of posted ledger entries by account code and date range.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_code": {
+            "type": "string",
+            "description": "Ledger account identifier"
+          },
+          "date_from": {
+            "type": "string",
+            "description": "ISO-8601 start date"
+          }
+        }
+      }
+    },
+    {
+      "name": "create_transfer_draft",
+      "description": "Stage a fund transfer draft requiring human approval before settlement.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target_account": {
+            "type": "string",
+            "description": "Destination account code"
+          },
+          "amount_krw": {
+            "type": "integer",
+            "description": "Transfer amount in KRW"
+          }
+        }
+      }
+    }
+  ]
+}
