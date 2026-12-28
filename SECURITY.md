@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security updates are maintained on the `main` branch (`0.1.x`).
+Security updates are maintained on the `main` branch (`0.2.x`).
 
 ## Reporting a Vulnerability
 

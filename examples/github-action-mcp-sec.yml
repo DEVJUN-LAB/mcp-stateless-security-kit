@@ -1,0 +1,35 @@
+# Copy this file to .github/workflows/mcp-sec.yml in your repository.
+# It fails the pull request when the MCP tool manifest no longer matches the
+# reviewed SHA-256 lockfile (tool added, removed, or modified).
+name: MCP manifest integrity
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # TODO: point these at your reviewed manifest and lockfile paths.
+  MANIFEST_PATH: examples/sample_manifest.json
+  LOCK_PATH: examples/sample_lock.json
+
+jobs:
+  mcp-sec-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install mcp-sec
+        run: >-
+          python -m pip install
+          "git+https://github.com/DEVJUN-LAB/mcp-stateless-security-kit.git@v0.2.0"
+
+      - name: Verify manifest against lockfile
+        run: mcp-sec verify "$MANIFEST_PATH" --lock "$LOCK_PATH" --format json

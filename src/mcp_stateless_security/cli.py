@@ -1,4 +1,4 @@
-"""Zero-dependency CLI (`mcp-sec`) for pinning and verifying MCP tool manifests."""
+"""Zero-dependency CLI (`mcp-sec`) for MCP manifest, audit-log, and policy checks."""
 
 from __future__ import annotations
 
@@ -8,7 +8,25 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mcp_stateless_security.audit import verify_chain
 from mcp_stateless_security.integrity import create_lockfile, verify_manifest
+from mcp_stateless_security.models import (
+    AuditEntry,
+    AuthClaims,
+    PolicyDecisionKind,
+    PolicyRule,
+)
+from mcp_stateless_security.policy import PolicyEngine
+
+# Dry-run claims for `check-policy`: no token is verified here, the scopes are
+# taken as given so operators can preview a PolicyEngine verdict in CI.
+_DRY_RUN_CLAIMS_EXP = 9999999999.0
+
+_CHECK_POLICY_EXIT_CODES: dict[PolicyDecisionKind, int] = {
+    PolicyDecisionKind.ALLOW: 0,
+    PolicyDecisionKind.DENY: 1,
+    PolicyDecisionKind.REQUIRE_APPROVAL: 2,
+}
 
 
 def _load_tools(manifest_path: Path) -> list[dict[str, Any]]:
@@ -79,11 +97,160 @@ def _run_verify(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+_AUDIT_STR_FIELDS = (
+    "timestamp",
+    "actor",
+    "tool_name",
+    "decision",
+    "detail",
+    "prev_hash",
+    "entry_hash",
+)
+
+
+def _parse_audit_entry(raw: Any, line_no: int) -> AuditEntry:
+    if not isinstance(raw, dict):
+        raise ValueError(f"line {line_no}: audit entry must be a JSON object")
+    sequence = raw.get("sequence")
+    if not isinstance(sequence, int) or isinstance(sequence, bool):
+        raise ValueError(f"line {line_no}: 'sequence' must be an integer")
+    fields: dict[str, str] = {}
+    for name in _AUDIT_STR_FIELDS:
+        value = raw.get(name)
+        if not isinstance(value, str):
+            raise ValueError(f"line {line_no}: '{name}' must be a string")
+        fields[name] = value
+    return AuditEntry(
+        sequence=sequence,
+        timestamp=fields["timestamp"],
+        actor=fields["actor"],
+        tool_name=fields["tool_name"],
+        decision=fields["decision"],
+        detail=fields["detail"],
+        prev_hash=fields["prev_hash"],
+        entry_hash=fields["entry_hash"],
+    )
+
+
+def _load_audit_entries(jsonl_path: Path) -> list[AuditEntry]:
+    entries: list[AuditEntry] = []
+    for line_no, line in enumerate(
+        jsonl_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not line.strip():
+            continue
+        try:
+            raw: Any = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"line {line_no}: invalid JSON ({exc.msg})") from exc
+        entries.append(_parse_audit_entry(raw, line_no))
+    return entries
+
+
+def _run_verify_audit(args: argparse.Namespace) -> int:
+    try:
+        entries = _load_audit_entries(Path(args.jsonl_path))
+    except (OSError, ValueError) as exc:
+        print(f"Error verifying audit log: {exc}", file=sys.stderr)
+        return 1
+
+    # An empty log trivially satisfies verify_chain([]), but it proves nothing
+    # about operations, so treat it as a verification failure.
+    if not entries:
+        passed, reason = False, "empty_audit_log"
+    elif verify_chain(entries):
+        passed, reason = True, "chain_intact"
+    else:
+        passed, reason = False, "hash_chain_mismatch"
+
+    if args.format == "json":
+        payload = {"passed": passed, "entries": len(entries), "reason": reason}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        status = "PASS" if passed else "FAIL"
+        print(f"[{status}] entries={len(entries)} reason={reason}")
+        if reason == "empty_audit_log":
+            print("  - audit log contains no entries; nothing was verified")
+        elif reason == "hash_chain_mismatch":
+            print("  - sequence, prev_hash linkage, or entry hash does not match")
+
+    return 0 if passed else 1
+
+
+def _load_policy_rules(policy_path: Path) -> list[PolicyRule]:
+    raw: Any = json.loads(policy_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("rules"), list):
+        raise ValueError("Policy JSON must be an object with a 'rules' list")
+    rules: list[PolicyRule] = []
+    for index, item in enumerate(raw["rules"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"rules[{index}] must be an object")
+        tool_name = item.get("tool_name")
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValueError(f"rules[{index}].tool_name must be a non-empty string")
+        required = item.get("required_scopes", [])
+        if not isinstance(required, list) or not all(
+            isinstance(scope, str) for scope in required
+        ):
+            raise ValueError(f"rules[{index}].required_scopes must be a list of strings")
+        requires_approval = item.get("requires_human_approval", False)
+        if not isinstance(requires_approval, bool):
+            raise ValueError(f"rules[{index}].requires_human_approval must be a boolean")
+        rules.append(
+            PolicyRule(
+                tool_name=tool_name,
+                required_scopes=frozenset(required),
+                requires_human_approval=requires_approval,
+            )
+        )
+    return rules
+
+
+def _run_check_policy(args: argparse.Namespace) -> int:
+    try:
+        engine = PolicyEngine(_load_policy_rules(Path(args.policy_path)))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"Error checking policy: {exc}", file=sys.stderr)
+        return 1
+
+    scopes = tuple(scope.strip() for scope in args.scopes.split(",") if scope.strip())
+    claims = AuthClaims(
+        sub="cli-dry-run",
+        aud="mcp-gateway",
+        exp=_DRY_RUN_CLAIMS_EXP,
+        scopes=scopes,
+    )
+    decision = engine.evaluate(
+        args.tool, claims, human_approved=args.human_approved
+    )
+    verdict = decision.kind.name
+
+    if args.format == "json":
+        payload = {
+            "decision": verdict,
+            "tool_name": decision.tool_name,
+            "reason": decision.reason,
+            "missing_scopes": list(decision.missing_scopes),
+            "scopes": list(scopes),
+            "human_approved": args.human_approved,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(f"{verdict} tool={decision.tool_name} reason={decision.reason}")
+        if decision.missing_scopes:
+            print(f"  missing_scopes={','.join(decision.missing_scopes)}")
+
+    return _CHECK_POLICY_EXIT_CODES[decision.kind]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build argument parser for the `mcp-sec` CLI."""
     parser = argparse.ArgumentParser(
         prog="mcp-sec",
-        description="Pin and verify MCP tool manifests against SHA-256 lockfiles.",
+        description=(
+            "Pin and verify MCP tool manifests, verify hash-chained audit "
+            "logs, and dry-run authorization policy decisions."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -101,6 +268,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format",
     )
 
+    audit_cmd = sub.add_parser(
+        "verify-audit",
+        help="Verify a hash-chained audit log (JSONL) for tampering.",
+    )
+    audit_cmd.add_argument("jsonl_path", help="Path to audit log JSONL file")
+    audit_cmd.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+
+    policy_cmd = sub.add_parser(
+        "check-policy",
+        help="Dry-run a PolicyEngine authorization decision (exit 0/2/1).",
+    )
+    policy_cmd.add_argument("policy_path", help="Path to policy JSON file")
+    policy_cmd.add_argument("--tool", required=True, help="Tool name to evaluate")
+    policy_cmd.add_argument(
+        "--scopes",
+        default="",
+        help="Comma-separated scopes held by the caller (may be empty)",
+    )
+    policy_cmd.add_argument(
+        "--human-approved",
+        action="store_true",
+        help="Simulate a completed human approval (HITL) step",
+    )
+    policy_cmd.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+
     return parser
 
 
@@ -112,6 +314,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_pin(args)
     if args.command == "verify":
         return _run_verify(args)
+    if args.command == "verify-audit":
+        return _run_verify_audit(args)
+    if args.command == "check-policy":
+        return _run_check_policy(args)
     return 1
 
 

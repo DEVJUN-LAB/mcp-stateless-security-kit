@@ -1,0 +1,18 @@
+{
+  "rules": [
+    {
+      "required_scopes": [
+        "orders:read"
+      ],
+      "requires_human_approval": false,
+      "tool_name": "read_orders"
+    },
+    {
+      "required_scopes": [
+        "orders:write"
+      ],
+      "requires_human_approval": true,
+      "tool_name": "refund_order"
+    }
+  ]
+}
