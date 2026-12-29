@@ -4,6 +4,21 @@
 
 로컬 `stdio` 기반 MCP 서버를 로드밸런서 뒤의 다중 컨테이너(Stateless Streamable HTTP) 환경으로 옮길 때 필요한 보안 경계 검증 유틸리티입니다. 외부 MCP 서버가 도구 설명·스키마를 몰래 바꾸는 스킬 변조(Rug-pull) 탐지, `Origin`/JSON-RPC 2.0/무상태 HMAC 토큰 검증, 기본 거부 RBAC + 승인 게이트(HITL), 변조 탐지형 감사 로그를 Python 3.11+ 표준 라이브러리만으로 구현했습니다.
 
+## Installation (설치 순서)
+
+Python 3.11+ 환경에서 아래 순서대로 실행합니다.
+
+```bash
+git clone https://github.com/DEVJUN-LAB/mcp-stateless-security-kit.git
+cd mcp-stateless-security-kit
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+mcp-sec --help
+```
+
+Windows: `.venv\Scripts\activate` · 기여: [CONTRIBUTING.md](CONTRIBUTING.md)
+
 ## Included Components
 
 | Module | Control Point | Details |
