@@ -42,6 +42,15 @@ mcp-sec verify-audit audit.jsonl --format json
 
 빈 파일은 해시 체인 관점에서는 자명하게 통과하지만 운영 증적으로는 아무것도 검증하지 못하므로, 의도적으로 실패(`exit 1`)로 처리합니다.
 
+## Example Flow
+
+1. `mcp-sec pin`으로 검토된 도구 매니페스트의 락파일을 만듭니다.
+2. 배포 전 `mcp-sec verify`로 매니페스트 변조 여부를 확인합니다.
+3. `mcp-sec check-policy`로 도구 호출 인가 결과를 미리 확인합니다.
+4. [`examples/gateway_demo.py`](examples/gateway_demo.py)로 요청 입구부터 승인 게이트와 감사 기록까지의 흐름을 실행합니다.
+5. 실행 후 `mcp-sec verify-audit`로 감사 로그 해시 체인을 검증합니다.
+
+
 ## Policy Dry-Run (`check-policy`)
 
 배포 전에 정책 파일 기준으로 특정 도구 호출이 허용되는지 미리 판정합니다. 스코프는 주어진 값 그대로 사용하며 토큰 검증은 하지 않는 드라이런입니다(내부 클레임은 `sub="cli-dry-run"`으로 구성됩니다). 정책 파일 형식은 [examples/policy.example.json](examples/policy.example.json)을 참고하세요.
